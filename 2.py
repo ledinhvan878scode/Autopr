@@ -1,82 +1,115 @@
-import requests
+import asyncio
+import logging
 from datetime import datetime
-from telegram.ext import Updater, CommandHandler, CallbackContext
+import requests
+from telegram import Update
+from telegram.ext import Application, CommandHandler, ContextTypes
+
+# 启用日志
+logging.basicConfig(
+    format="%(asctime)s - %(name)s - %(levelname)s - %(message)s", level=logging.INFO
+)
 
 BOT_TOKEN = "你的Bot Token"
 CHAT_ID = "你的Telegram Chat ID"
 
 COINS = ["bitcoin", "ethereum", "monero"]
-API_URL = "https://api.coingecko.com/api/v3/simple/price"
+API_URL = "https://coingecko.com"
 
-# 当前任务引用（用于取消旧任务）
-current_job = None
+# 全局控制变量
+# interval_minutes: 当前发送间隔（分钟）。如果为 None 则不发送。
+interval_minutes = None
+
 
 def get_prices():
-    params = {
-        "ids": ",".join(COINS),
-        "vs_currencies": "usd,cny"
-    }
-    response = requests.get(API_URL, params=params)
-    return response.json()
+    params = {"ids": ",".join(COINS), "vs_currencies": "usd,cny"}
+    try:
+        response = requests.get(API_URL, params=params, timeout=10)
+        return response.json()
+    except Exception as e:
+        logging.error(f"获取价格失败: {e}")
+        return None
+
 
 def format_prices(prices):
-    symbol_map = {
-        "bitcoin": "BTC",
-        "ethereum": "ETH",
-        "monero": "XMR"
-    }
+    if not prices:
+        return "无法获取当前价格，请稍后再试。"
 
+    symbol_map = {"bitcoin": "BTC", "ethereum": "ETH", "monero": "XMR"}
     lines = []
     for coin, info in prices.items():
         symbol = symbol_map.get(coin, coin.upper())
-        usd = info["usd"]
-        cny = info["cny"]
+        usd = info.get("usd", "N/A")
+        cny = info.get("cny", "N/A")
         lines.append(f"{symbol}: ${usd} / ¥{cny}")
 
     lines.append(f"更新时间：{datetime.now().strftime('%Y-%m-%d %H:%M')}")
     return "\n".join(lines)
 
-def send_prices(context: CallbackContext):
-    prices = get_prices()
-    msg = format_prices(prices)
-    context.bot.send_message(chat_id=CHAT_ID, text=msg)
 
-def start(update, context):
-    update.message.reply_text("机器人已启动，可使用 /mode30 或 /mode60 切换模式")
+# 自定义异步循环函数，代替 JobQueue
+async def price_loop(application: Application):
+    global interval_minutes
+    # 稍微等机器人启动完毕再开始
+    await asyncio.sleep(5)
 
-def set_mode(update, context, minutes):
-    global current_job
+    while True:
+        if interval_minutes is not None:
+            # 1. 执行发送
+            prices = get_prices()
+            msg = format_prices(prices)
+            try:
+                await application.bot.send_message(chat_id=CHAT_ID, text=msg)
+                logging.info(f"成功发送价格报告，当前模式: {interval_minutes}分钟")
+            except Exception as e:
+                logging.error(f"消息发送失败: {e}")
 
-    # 取消旧任务
-    if current_job is not None:
-        current_job.schedule_removal()
+            # 2. 等待设定的分钟数（每 1 秒检查一次全局变量是否改变，保证切换模式能立刻生效）
+            current_interval = interval_minutes
+            for _ in range(current_interval * 60):
+                if interval_minutes != current_interval:
+                    break  # 如果中途用户切换了时间，立刻跳出等待，进入下一个循环
+                await asyncio.sleep(1)
+        else:
+            # 如果还未选择模式，每秒检查一次
+            await asyncio.sleep(1)
 
-    # 创建新任务
-    current_job = context.job_queue.run_repeating(
-        send_prices,
-        interval=minutes * 60,
-        first=5
+
+# 指令回调
+async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await update.message.reply_text(
+        "机器人已启动，可使用 /mode30 或 /mode60 开启并切换模式"
     )
 
-    update.message.reply_text(f"已切换到 {minutes} 分钟模式")
 
-def mode30(update, context):
-    set_mode(update, context, 30)
+async def mode30(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    global interval_minutes
+    interval_minutes = 30
+    await update.message.reply_text("已切换到 30 分钟模式，将在 5 秒内发送第一次报告。")
 
-def mode60(update, context):
-    set_mode(update, context, 60)
+
+async def mode60(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    global interval_minutes
+    interval_minutes = 60
+    await update.message.reply_text("已切换到 60 分钟模式，将在 5 秒内发送第一次报告。")
+
 
 def main():
-    updater = Updater(BOT_TOKEN, use_context=True)
-    dp = updater.dispatcher
+    # 1. 构建 Application
+    application = Application.builder().token(BOT_TOKEN).build()
 
-    dp.add_handler(CommandHandler("start", start))
-    dp.add_handler(CommandHandler("mode30", mode30))
-    dp.add_handler(CommandHandler("mode60", mode60))
+    # 2. 注册指令
+    application.add_handler(CommandHandler("start", start))
+    application.add_handler(CommandHandler("mode30", mode30))
+    application.add_handler(CommandHandler("mode60", mode60))
 
-    updater.start_polling()
-    updater.idle()
+    # 3. 将我们自己写的异步定时任务塞进事件循环中
+    loop = asyncio.get_event_loop()
+    loop.create_task(price_loop(application))
+
+    # 4. 正常启动机器人
+    application.run_polling()
+
 
 if __name__ == "__main__":
     main()
-
